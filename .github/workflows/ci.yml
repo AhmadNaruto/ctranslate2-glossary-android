@@ -44,7 +44,7 @@ jobs:
         run: cmake --build build --target ctranslate2_test benchmark_glossary -j"$(nproc)"
 
       - name: Run Glossary and Decoding unit tests
-        run: ./build/tests/ctranslate2_test --gtest_filter="GlossaryTest.*:DecodingTest.*"
+        run: ./build/tests/ctranslate2_test ./tests/data --gtest_filter="GlossaryTest.*:DecodingTest.*"
 
       - name: Run glossary microbenchmark
         run: ./build/tests/benchmark_glossary
@@ -52,8 +52,8 @@ jobs:
   android-arm64-jni:
     runs-on: ubuntu-24.04
     env:
-      SPM_TAG: v0.2.2
-      ABSL_TAG: 20260526.0
+      SPM_TAG: "v0.2.2"
+      ABSL_TAG: "20260526.0"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
