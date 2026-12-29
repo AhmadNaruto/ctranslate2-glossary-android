@@ -31,7 +31,9 @@
 #include <exception>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -48,13 +50,32 @@ namespace {
 struct Engine {
     std::unique_ptr<ctranslate2::Translator> translator;
     sentencepiece::SentencePieceProcessor pieces;
-    // Per target script, the sorted ids its sentences may use; filled on first use.
+    // Per target script or tag (e.g. "ind_Latn"), the sorted ids its sentences may use; filled on first use.
     std::map<std::string, std::vector<size_t>> scripts;
+    // Cached output-layer cut per decoder instance to avoid re-copying & repacking weights every batch.
+    std::mutex cut_mutex;
+    std::unordered_map<const ctranslate2::layers::Decoder*, std::vector<size_t>> active_cuts;
 };
 
-// Decoding stops here even if the model never says "</s>": a sentence that
-// reaches it has gone into a loop, which greedy NLLB can on odd input.
-constexpr size_t kMaxDecoding = 256;
+// Decoding stops here even if the model never says "</s>": 512 matches NLLB-200's
+// positional limit and gives dense CJK->Indonesian paragraphs enough room.
+constexpr size_t kMaxDecoding = 512;
+
+bool endsWith(const std::string& value, const std::string& suffix) {
+    return value.size() >= suffix.size() &&
+           value.compare(value.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+bool isCjkScriptTag(const std::string& tag) {
+    return endsWith(tag, "_Hans") || endsWith(tag, "_Hant") ||
+           endsWith(tag, "_Jpan") || endsWith(tag, "_Hang");
+}
+
+size_t computeMaxLength(const std::string& source, size_t longest) {
+    // Chinese/CJK tokens commonly expand 2.2x-2.8x into Indonesian tokens.
+    const size_t multiplier = isCjkScriptTag(source) ? 3 : 2;
+    return std::min(kMaxDecoding, longest * multiplier + 24);
+}
 
 struct Range {
     char32_t first;
@@ -70,6 +91,9 @@ const std::map<std::string, std::vector<Range>>& scriptRanges() {
                                         {0x4E00, 0x9FFF}, {0xF900, 0xFAFF}, {0x20000, 0x323AF}};
         const Range danda = {0x0964, 0x0965};
         std::map<std::string, std::vector<Range>> t = {
+            // Tighter Latin range for Indonesian (ASCII + Latin-1 accents + full-width ASCII),
+            // avoiding Vietnamese/Turkish/Eastern-European extended Latin blocks.
+            {"ind_Latn", {{0x41, 0x5A}, {0x61, 0x7A}, {0xC0, 0xFF}, {0xFF21, 0xFF3A}, {0xFF41, 0xFF5A}}},
             {"Latn", {{0x41, 0x5A}, {0x61, 0x7A}, {0xC0, 0x2FF}, {0x1D00, 0x1DBF}, {0x1E00, 0x1EFF},
                       {0x2C60, 0x2C7F}, {0xA720, 0xA7FF}, {0xAB30, 0xAB6F}, {0xFF21, 0xFF3A}, {0xFF41, 0xFF5A}}},
             {"Arab", {{0x0600, 0x06FF}, {0x0750, 0x077F}, {0x0870, 0x08FF}, {0xFB50, 0xFDFF}, {0xFE70, 0xFEFF}}},
@@ -142,13 +166,19 @@ bool writtenIn(const std::string& token, const std::vector<Range>& ranges) {
 // target's script and the neutral pieces, never another language's tag.
 // Empty when the script is not in the table: the whole vocabulary, then.
 const std::vector<size_t>& scriptIds(Engine* e, const ctranslate2::Vocabulary& vocabulary, const std::string& target) {
-    const size_t cut = target.rfind('_');
-    const std::string script = cut == std::string::npos ? "" : target.substr(cut + 1);
-    auto cached = e->scripts.find(script);
+    const auto& table = scriptRanges();
+    std::string key;
+    if (table.find(target) != table.end()) {
+        key = target;
+    } else {
+        const size_t cut = target.rfind('_');
+        key = cut == std::string::npos ? "" : target.substr(cut + 1);
+    }
+    auto cached = e->scripts.find(key);
     if (cached != e->scripts.end()) return cached->second;
     std::vector<size_t> ids;
-    const auto ranges = scriptRanges().find(script);
-    if (ranges != scriptRanges().end()) {
+    const auto ranges = table.find(key);
+    if (ranges != table.end()) {
         for (size_t id = 0; id < vocabulary.size(); ++id) {
             const std::string& token = vocabulary.to_token(id);
             const size_t tag = token.find('_');
@@ -160,7 +190,7 @@ const std::vector<size_t>& scriptIds(Engine* e, const ctranslate2::Vocabulary& v
         std::sort(ids.begin(), ids.end());
         ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
     }
-    return e->scripts.emplace(script, std::move(ids)).first->second;
+    return e->scripts.emplace(key, std::move(ids)).first->second;
 }
 
 // What Translator::translate_batch does for this model, with the output layer
@@ -168,6 +198,7 @@ const std::vector<size_t>& scriptIds(Engine* e, const ctranslate2::Vocabulary& v
 // thread pool and ruy context), through CTranslate2's public layers.
 std::vector<std::vector<std::string>> decodeRestricted(Engine* e, ctranslate2::models::SequenceToSequenceReplica& base,
                                                        const std::vector<std::vector<std::string>>& batch,
+                                                       const std::string& source,
                                                        const std::string& target,
                                                        const ctranslate2::DecodingOptions& options) {
     auto& replica = dynamic_cast<ctranslate2::models::EncoderDecoderReplica&>(base);
@@ -193,7 +224,20 @@ std::vector<std::vector<std::string>> decodeRestricted(Engine* e, ctranslate2::m
         target_vocabulary.to_ids({{target}}, 0, model.decoder_start_token(), nullptr);
     std::vector<size_t> allowed = scriptIds(e, target_vocabulary, target);
     if (!allowed.empty()) {
-        for (const auto& sentence : source_ids) allowed.insert(allowed.end(), sentence.begin(), sentence.end());
+        // When translating Chinese/CJK into Indonesian, omit source Hanzi IDs from `allowed`
+        // so untranslated CJK characters do not leak into Indonesian output and the output-layer
+        // cut stays identical across every paragraph in a chapter.
+        const bool copy_source_tokens = !(target == "ind_Latn" && isCjkScriptTag(source));
+        if (copy_source_tokens) {
+            const size_t source_tag_id = source_vocabulary.contains(source)
+                ? source_vocabulary.to_id(source, /*allow_unk=*/true)
+                : static_cast<size_t>(-1);
+            for (const auto& sentence : source_ids) {
+                for (const size_t id : sentence) {
+                    if (id != source_tag_id) allowed.push_back(id);
+                }
+            }
+        }
         allowed.insert(allowed.end(), start[0].begin(), start[0].end());
         for (const auto& sent_entries : options.glossary.entries) {
             for (const auto& entry : sent_entries) {
@@ -205,12 +249,25 @@ std::vector<std::vector<std::string>> decodeRestricted(Engine* e, ctranslate2::m
         std::sort(allowed.begin(), allowed.end());
         allowed.erase(std::unique(allowed.begin(), allowed.end()), allowed.end());
     }
-    // Back to the whole vocabulary first: update_output_layer adds a new
-    // cut's id map to the last one's without clearing it (emplace keeps the
-    // old entries), so two cuts in a row would map the forced target tag,
-    // and every id after it, to the wrong rows. The reset clears the map.
-    decoder.update_output_layer(model.preferred_size_multiple());
-    if (!allowed.empty()) decoder.update_output_layer(model.preferred_size_multiple(), allowed);
+
+    // Reuse the active output-layer cut when `allowed` is unchanged across batches,
+    // avoiding ~145 MB weight selection + ruy repacking on every paragraph.
+    {
+        std::lock_guard<std::mutex> lock(e->cut_mutex);
+        auto it = e->active_cuts.find(&decoder);
+        if (allowed.empty()) {
+            if (it != e->active_cuts.end()) {
+                decoder.update_output_layer(model.preferred_size_multiple());
+                e->active_cuts.erase(it);
+            }
+        } else if (it == e->active_cuts.end() || it->second != allowed) {
+            // Reset to the full vocabulary first: update_output_layer uses emplace() on its
+            // reverse id map without clearing prior entries.
+            decoder.update_output_layer(model.preferred_size_multiple());
+            decoder.update_output_layer(model.preferred_size_multiple(), allowed);
+            e->active_cuts[&decoder] = allowed;
+        }
+    }
 
     const std::vector<std::vector<size_t>> starts(batch.size(), start[0]);
     const std::vector<size_t> end_ids{target_vocabulary.eos_id()};
@@ -319,6 +376,7 @@ Java_my_noveldokusha_ct2_Ct2Native_nativeTranslate(
         JNIEnv* env, jobject, jlong handle, jobjectArray texts, jstring sourceTag, jstring targetTag, jint beam) {
     try {
         Engine* e = engine(handle);
+        if (e == nullptr) throw std::invalid_argument("Invalid CTranslate2 engine handle");
         const std::string source = string(env, sourceTag);
         const std::string target = string(env, targetTag);
         const std::vector<std::string> inputs = utf8(env, texts);
@@ -337,12 +395,11 @@ Java_my_noveldokusha_ct2_Ct2Native_nativeTranslate(
         }
         ctranslate2::DecodingOptions options;
         options.beam_size = static_cast<size_t>(std::max(1, static_cast<int>(beam)));
-        // A translation runs to about twice its source at most; the cap
-        // stops a loop well before kMaxDecoding on a short line.
-        options.max_length = std::min(kMaxDecoding, longest * 2 + 10);
+        options.repetition_penalty = 1.05f;
+        options.max_length = computeMaxLength(source, longest);
         auto results = e->translator
             ->post<std::vector<std::vector<std::string>>>([&](ctranslate2::models::SequenceToSequenceReplica& replica) {
-                return decodeRestricted(e, replica, batch, target, options);
+                return decodeRestricted(e, replica, batch, source, target, options);
             })
             .get();
         std::vector<std::string> out;
@@ -394,7 +451,8 @@ Java_my_noveldokusha_ct2_Ct2Native_nativeTranslateWithGlossary(
 
         ctranslate2::DecodingOptions options;
         options.beam_size = static_cast<size_t>(std::max(1, static_cast<int>(beam)));
-        options.max_length = std::min(kMaxDecoding, longest * 2 + 10);
+        options.repetition_penalty = 1.05f;
+        options.max_length = computeMaxLength(source, longest);
 
         if (!json_str.empty()) {
             auto parsed = ctranslate2::load_glossary_from_json(json_str);
@@ -412,7 +470,7 @@ Java_my_noveldokusha_ct2_Ct2Native_nativeTranslateWithGlossary(
 
         auto results = e->translator
             ->post<std::vector<std::vector<std::string>>>([&](ctranslate2::models::SequenceToSequenceReplica& replica) {
-                return decodeRestricted(e, replica, batch, target, options);
+                return decodeRestricted(e, replica, batch, source, target, options);
             })
             .get();
 
@@ -434,6 +492,75 @@ Java_my_noveldokusha_ct2_Ct2Native_nativeTranslateWithGlossary(
     return nullptr;
 }
 
+// Encodes glossary target strings using the already-loaded SentencePiece model
+// and target Vocabulary, avoiding loading shared_vocabulary.txt in Kotlin.
+JNIEXPORT jobjectArray JNICALL
+Java_my_noveldokusha_ct2_Ct2Native_nativeEncodeGlossaryTerms(
+        JNIEnv* env, jobject, jlong handle, jobjectArray terms) {
+    try {
+        Engine* e = engine(handle);
+        if (e == nullptr) throw std::invalid_argument("Invalid CTranslate2 engine handle");
+        const jsize n = terms != nullptr ? env->GetArrayLength(terms) : 0;
+        std::vector<std::vector<std::string>> piece_lists;
+        piece_lists.reserve(static_cast<size_t>(n));
+        for (jsize i = 0; i < n; ++i) {
+            auto jstr = static_cast<jstring>(env->GetObjectArrayElement(terms, i));
+            const std::string term = jstr != nullptr ? string(env, jstr) : "";
+            if (jstr != nullptr) env->DeleteLocalRef(jstr);
+            std::vector<std::string> pieces;
+            if (!term.empty()) {
+                const auto status = e->pieces.Encode(term, &pieces);
+                if (!status.ok()) throw std::runtime_error(status.ToString());
+            }
+            piece_lists.push_back(std::move(pieces));
+        }
+
+        auto id_lists = e->translator
+            ->post<std::vector<std::vector<jint>>>([&](ctranslate2::models::SequenceToSequenceReplica& base) {
+                auto& replica = dynamic_cast<ctranslate2::models::EncoderDecoderReplica&>(base);
+                const auto& model = static_cast<const ctranslate2::models::SequenceToSequenceModel&>(*replica.model());
+                const auto& vocab = model.get_target_vocabulary();
+                std::vector<std::vector<jint>> out;
+                out.reserve(piece_lists.size());
+                for (const auto& pieces : piece_lists) {
+                    std::vector<jint> ids;
+                    ids.reserve(pieces.size());
+                    bool valid = !pieces.empty();
+                    for (const auto& piece : pieces) {
+                        if (!vocab.contains(piece)) {
+                            valid = false;
+                            break;
+                        }
+                        ids.push_back(static_cast<jint>(vocab.to_id(piece, /*allow_unk=*/false)));
+                    }
+                    if (!valid) ids.clear();
+                    out.push_back(std::move(ids));
+                }
+                return out;
+            })
+            .get();
+
+        jclass int_arr_cls = env->FindClass("[I");
+        jobjectArray out = env->NewObjectArray(static_cast<jsize>(id_lists.size()), int_arr_cls, nullptr);
+        if (out == nullptr) return nullptr;
+        for (size_t i = 0; i < id_lists.size(); ++i) {
+            const auto& ids = id_lists[i];
+            jintArray arr = env->NewIntArray(static_cast<jsize>(ids.size()));
+            if (arr == nullptr) return nullptr;
+            if (!ids.empty())
+                env->SetIntArrayRegion(arr, 0, static_cast<jsize>(ids.size()), ids.data());
+            env->SetObjectArrayElement(out, static_cast<jsize>(i), arr);
+            env->DeleteLocalRef(arr);
+        }
+        return out;
+    } catch (const std::exception& e) {
+        throwJava(env, e.what());
+    } catch (...) {
+        throwJava(env, "Glossary term encoding failed");
+    }
+    return nullptr;
+}
+
 // For a model told the target on the source side and decoding from its own
 // start token, as T5 models like MADLAD-400 are: each of texts becomes
 // [prefix] + SentencePiece pieces + "</s>", and the whole vocabulary is
@@ -443,6 +570,7 @@ Java_my_noveldokusha_ct2_Ct2Native_nativeTranslatePrefixed(
         JNIEnv* env, jobject, jlong handle, jobjectArray texts, jstring prefixTag, jint beam) {
     try {
         Engine* e = engine(handle);
+        if (e == nullptr) throw std::invalid_argument("Invalid CTranslate2 engine handle");
         const std::string prefix = string(env, prefixTag);
         const std::vector<std::string> inputs = utf8(env, texts);
         std::vector<std::vector<std::string>> batch;

@@ -139,9 +139,17 @@ cmake --build build-android --target wmct2 -j"$(nproc)"
 
 - `nativeLoad(String modelDir, int threads): long`
 - `nativeFree(long handle): void`
+- `nativeEncodeGlossaryTerms(long handle, String[] terms): int[][]`
 - `nativeTranslate(long handle, byte[][] texts, String sourceTag, String targetTag, int beam): byte[][]`
 - `nativeTranslateWithGlossary(long handle, byte[][] texts, String sourceTag, String targetTag, int beam, String glossaryJson): byte[][]`
 - `nativeTranslatePrefixed(long handle, byte[][] texts, String prefix, int beam): byte[][]`
+
+### NoveLA `en -> id` & `zh -> id` Optimizations
+
+- **Indonesian-specific output cut (`ind_Latn`)**: restricts output vocabulary to ASCII Latin, Latin-1 accents, full-width ASCII, and neutral punctuation/numbers/spaces (excluding unrelated extended Latin blocks).
+- **Output-layer cut caching (`Engine::active_cuts`)**: reuses the active `Decoder::update_output_layer` projection across paragraphs when `allowed` is unchanged, avoiding repeated ~145 MB weight copies and `ruy` repacks.
+- **Clean CJK → Indonesian decoding**: omits raw Chinese Hanzi `source_ids` from `allowed` when `target == "ind_Latn"` (`zho_Hans` / `zho_Hant` → `ind_Latn`), preventing untranslated Hanzi leakage and maximizing output-layer cache hits.
+- **CJK-aware length budget & loop guard**: raises `kMaxDecoding` to `512`, uses `3×` source length budget for CJK sources (`2×` otherwise), and applies `repetition_penalty = 1.05f`.
 
 ---
 

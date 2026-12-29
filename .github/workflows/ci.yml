@@ -108,6 +108,7 @@ jobs:
           "$BIN/llvm-readelf" -h build-android/libwmct2-stripped.so | grep -E "Machine:|Class:"
           "$BIN/llvm-nm" -D build-android/libwmct2-stripped.so | grep "Java_my_noveldokusha_ct2_Ct2Native_"
           "$BIN/llvm-nm" -D build-android/libwmct2-stripped.so | grep -q "Java_my_noveldokusha_ct2_Ct2Native_nativeTranslateWithGlossary"
+          "$BIN/llvm-nm" -D build-android/libwmct2-stripped.so | grep -q "Java_my_noveldokusha_ct2_Ct2Native_nativeEncodeGlossaryTerms"
 
       - name: Upload libwmct2.so artifact
         uses: actions/upload-artifact@v4
