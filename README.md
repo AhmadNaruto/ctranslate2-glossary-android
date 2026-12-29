@@ -1,145 +1,175 @@
-[![CI](https://github.com/OpenNMT/CTranslate2/workflows/CI/badge.svg)](https://github.com/OpenNMT/CTranslate2/actions?query=workflow%3ACI) [![PyPI version](https://badge.fury.io/py/ctranslate2.svg)](https://badge.fury.io/py/ctranslate2) [![Documentation](https://img.shields.io/badge/docs-latest-blue.svg)](https://opennmt.net/CTranslate2/) [![Gitter](https://badges.gitter.im/OpenNMT/CTranslate2.svg)](https://gitter.im/OpenNMT/CTranslate2?utm_source=badge&utm_medium=badge&utm_campaign=pr-badge) [![Forum](https://img.shields.io/discourse/status?server=https%3A%2F%2Fforum.opennmt.net%2F)](https://forum.opennmt.net/)
+# ctranslate2-glossary-android
 
-# CTranslate2
+A customized build of [OpenNMT/CTranslate2](https://github.com/OpenNMT/CTranslate2) (`v4.8.4`) featuring a stateless `GlossaryLogitsProcessor` for constrained decoding and an Android `arm64-v8a` JNI bridge (`libwmct2.so`) with bundled SentencePiece tokenization.
 
-CTranslate2 is a C++ and Python library for efficient inference with Transformer models.
+---
 
-The project implements a custom runtime that applies many performance optimization techniques such as weights quantization, layers fusion, batch reordering, etc., to [accelerate and reduce the memory usage](#benchmarks) of Transformer models on CPU and GPU.
+## Features
 
-The following model types are currently supported:
+- **Stateless `GlossaryLogitsProcessor`** ([glossary_logits_processor.h](include/ctranslate2/glossary_logits_processor.h), [glossary_logits_processor.cc](src/glossary_logits_processor.cc))
+  - Recomputes term satisfaction and partial-match state directly from `sequences` on every decoding step, making it resilient to beam search reordering and safe across concurrent calls.
+  - Supports **logit biasing**, **multi-token suffix forcing**, **alternative target variants**, and **target-prefix offset** handling.
+  - Supports **`strict` deadline forcing** with graceful release when remaining decoding budget cannot accommodate unsatisfied entries.
+  - Automatically switches from linear scanning to a flat CSR **prefix trie** when the number of glossary entries meets `trie_threshold` (default: `100`).
+- **JSON Glossary Loader & Translator Overloads** ([glossary.h](include/ctranslate2/glossary.h), [glossary.cc](src/glossary.cc), [translator.h](include/ctranslate2/translator.h))
+  - Fault-tolerant `load_glossary_from_json` parser (returns an empty `GlossaryConfig` on malformed input).
+  - Per-batch `glossary` overloads on `Translator::translate_batch` and `Translator::translate_batch_async`, plus `TranslationOptions::glossary_bias` and `TranslationOptions::glossary_strict`.
+- **Android `arm64-v8a` JNI Bridge (`libwmct2.so`)** ([native/ctranslate2-jni/](native/ctranslate2-jni/README.md))
+  - CPU-only build using Google's `ruy` for INT8/float GEMM (no BLAS, no OpenMP) and static `SentencePiece` (`v0.2.2`) + `Abseil` (`20260526.0`).
+  - Targeted for `arm64-v8a` (`-march=armv8.2-a+dotprod+fp16 -mtune=cortex-a76`), Android API 24+, 16 KB page-size alignment (`-Wl,-z,max-page-size=16384`), and `c++_static`.
+  - Exports `JNI_OnLoad` and `Ct2Native` bridge methods including `nativeTranslateWithGlossary`.
 
-* Encoder-decoder models: Transformer base/big, M2M-100, NLLB, BART, mBART, Pegasus, T5, UMT5, Whisper, T5Gemma, T5Gemma2, MADLAD-400
-* Decoder-only models: GPT-2, GPT-J, GPT-NeoX, OPT, BLOOM, MPT, Llama, Mistral, Gemma, CodeGen, GPTBigCode, Falcon, Qwen2
-* Encoder-only models: BERT, DistilBERT, XLM-RoBERTa
-* Text-to-speech (TTS) models: Drama 3 (experimental)
+---
 
-Compatible models should be first converted into an optimized model format. The library includes converters for multiple frameworks:
+## Repository Additions
 
-* [OpenNMT-py](https://opennmt.net/CTranslate2/guides/opennmt_py.html)
-* [OpenNMT-tf](https://opennmt.net/CTranslate2/guides/opennmt_tf.html)
-* [Fairseq](https://opennmt.net/CTranslate2/guides/fairseq.html)
-* [Marian](https://opennmt.net/CTranslate2/guides/marian.html)
-* [OPUS-MT](https://opennmt.net/CTranslate2/guides/opus_mt.html)
-* [Transformers](https://opennmt.net/CTranslate2/guides/transformers.html)
+| Path | Description |
+| --- | --- |
+| [include/ctranslate2/glossary.h](include/ctranslate2/glossary.h) | `GlossaryEntry`, `GlossaryConfig`, and `load_glossary_from_json` declarations |
+| [src/glossary.cc](src/glossary.cc) | Fault-tolerant `nlohmann::json` glossary payload parser |
+| [include/ctranslate2/glossary_logits_processor.h](include/ctranslate2/glossary_logits_processor.h) | Stateless `GlossaryLogitsProcessor` interface and trie structures |
+| [src/glossary_logits_processor.cc](src/glossary_logits_processor.cc) | Constrained decoding, suffix forcing, deadline logic, and CSR prefix trie |
+| [include/ctranslate2/decoding.h](include/ctranslate2/decoding.h) | `GlossaryOptions` integrated into `DecodingOptions` |
+| [src/decoding.cc](src/decoding.cc) | Instantiates `GlossaryLogitsProcessor` and remaps token IDs on cut output layers |
+| [include/ctranslate2/translation.h](include/ctranslate2/translation.h) | `glossary_bias` and `glossary_strict` fields on `TranslationOptions` |
+| [include/ctranslate2/translator.h](include/ctranslate2/translator.h) | Per-batch `glossary` overloads on `Translator::translate_batch` / `translate_batch_async` |
+| [native/ctranslate2-jni/](native/ctranslate2-jni/) | JNI wrapper (`ct2_jni.cpp`), CMake config, `build.sh`, `jni.map`, `stub.c`, and details |
+| [tests/glossary_test.cc](tests/glossary_test.cc) | GoogleTest unit tests (`GlossaryTest.*`) |
+| [tests/benchmark_glossary.cc](tests/benchmark_glossary.cc) | Microbenchmark (`benchmark_glossary`) |
+| [.github/workflows/ci.yml](.github/workflows/ci.yml) | GitHub Actions CI for Linux tests/benchmark and Android `arm64-v8a` JNI build |
 
-The project is production-oriented and comes with [backward compatibility guarantees](https://opennmt.net/CTranslate2/versioning.html), but it also includes experimental features related to model compression and inference acceleration.
+---
 
-## Key features
+## Glossary JSON Schema
 
-* **Fast and efficient execution on CPU and GPU**<br/>The execution [is significantly faster and requires less resources](#benchmarks) than general-purpose deep learning frameworks on supported models and tasks thanks to many advanced optimizations: layer fusion, padding removal, batch reordering, in-place operations, caching mechanism, etc.
-* **Quantization and reduced precision**<br/>The model serialization and computation support weights with [reduced precision](https://opennmt.net/CTranslate2/quantization.html): 16-bit floating points (FP16), 16-bit brain floating points (BF16), 16-bit integers (INT16), 8-bit integers (INT8) and AWQ quantization (INT4).
-* **Multiple CPU architectures support**<br/>The project supports x86-64 and AArch64/ARM64 processors and integrates multiple backends that are optimized for these platforms: [Intel MKL](https://software.intel.com/content/www/us/en/develop/tools/oneapi/components/onemkl.html), [oneDNN](https://github.com/oneapi-src/oneDNN), [OpenBLAS](https://www.openblas.net/), [Ruy](https://github.com/google/ruy), and [Apple Accelerate](https://developer.apple.com/documentation/accelerate).
-* **Automatic CPU detection and code dispatch**<br/>One binary can include multiple backends (e.g. Intel MKL and oneDNN) and instruction set architectures (e.g. AVX, AVX2) that are automatically selected at runtime based on the CPU information.
-* **Parallel and asynchronous execution**<br/>Multiple batches can be processed in parallel and asynchronously using multiple GPUs or CPU cores.
-* **Dynamic memory usage**<br/>The memory usage changes dynamically depending on the request size while still meeting performance requirements thanks to caching allocators on both CPU and GPU.
-* **Lightweight on disk**<br/>Quantization can make the models 4 times smaller on disk with minimal accuracy loss.
-* **Simple integration**<br/>The project has few dependencies and exposes simple APIs in [Python](https://opennmt.net/CTranslate2/python/overview.html) and C++ to cover most integration needs.
-* **Configurable and interactive decoding**<br/>[Advanced decoding features](https://opennmt.net/CTranslate2/decoding.html) allow autocompleting a partial sequence and returning alternatives at a specific location in the sequence.
-* **Support tensor parallelism for distributed inference**<br/>Very large model can be split into multiple GPUs. Following this [documentation](docs/parallel.md#model-and-tensor-parallelism) to set up the required environment.
+`load_glossary_from_json` accepts either an object with options or a raw JSON array of entries (single list or per-sentence batch list):
 
-Some of these features are difficult to achieve with standard deep learning frameworks and are the motivation for this project.
+```json
+{
+  "bias": 10.0,
+  "strict": false,
+  "trie_threshold": 100,
+  "entries": [
+    {
+      "source_term": "keyboard",
+      "target_term": [1234, 5678],
+      "variants": [
+        [1234, 5679]
+      ],
+      "case_sensitive": true
+    }
+  ]
+}
+```
 
-## Installation and usage
+- **Top-level keys**: `bias` (float, default `10.0`), `strict` (bool, default `false`), `trie_threshold` (unsigned int, default `100`), and one of `sentences`, `entries`, or `glossary` (an array of entry objects for all sentences, or an array of arrays aligned per sentence in the batch).
+- **Entry fields**: `target_term` (or `target_ids`) as an integer token-ID array, optional `variants` (array of token-ID arrays), optional `source_term` (string), and optional `case_sensitive` (bool, default `true`).
 
-CTranslate2 can be installed with pip:
+---
+
+## Building & Testing (Linux CPU)
+
+### Prerequisites
+
+- CMake (`>= 3.18`), Ninja, and a C++17 compiler
+- Git submodules for CPU + GoogleTest:
 
 ```bash
-pip install ctranslate2
+git submodule update --init --depth 1 \
+  third_party/ruy \
+  third_party/spdlog \
+  third_party/cpu_features \
+  third_party/googletest
+git -C third_party/ruy submodule update --init --depth 1 third_party/cpuinfo
 ```
 
-The Python module is used to convert models and can translate or generate text with few lines of code:
+### Build and Run Tests & Benchmark
 
-```python
-translator = ctranslate2.Translator(translation_model_path)
-translator.translate_batch(tokens)
+```bash
+cmake -S . -B build -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DBUILD_SHARED_LIBS=OFF \
+  -DWITH_MKL=OFF \
+  -DWITH_DNNL=OFF \
+  -DWITH_OPENBLAS=OFF \
+  -DWITH_RUY=ON \
+  -DWITH_CUDA=OFF \
+  -DOPENMP_RUNTIME=NONE \
+  -DBUILD_CLI=OFF \
+  -DBUILD_TESTS=ON
 
-generator = ctranslate2.Generator(generation_model_path)
-generator.generate_batch(start_tokens)
+cmake --build build --target ctranslate2_test benchmark_glossary -j"$(nproc)"
+
+./build/tests/ctranslate2_test ./tests/data --gtest_filter="GlossaryTest.*:DecodingTest.*"
+./build/tests/benchmark_glossary
 ```
 
-See the [documentation](https://opennmt.net/CTranslate2) for more information and examples.
+---
 
-If you have an AMD ROCm GPU, we provide specific Python wheels on the [releases page](https://github.com/OpenNMT/CTranslate2/releases/).
+## Building Android JNI (`libwmct2.so`)
 
-## Recommended libraries
+For full details on JNI contracts, ABI choices, and SentencePiece/Abseil dependencies, see [native/ctranslate2-jni/README.md](native/ctranslate2-jni/README.md).
 
-* [ctranslate2-web-server](https://github.com/jordimas/ctranslate2-web-server): a web server exposing an OpenAI-compatible REST API for CTranslate2 models.
-* [faster-whisper](https://github.com/SYSTRAN/faster-whisper): fast speech-to-text transcription with Whisper and CTranslate2.
-* [faster-tts](https://github.com/jordimas/faster_tts): text-to-speech with CTranslate2 and experimental Drama 3 support.
+### Quick Build (CI / Standalone `arm64-v8a`)
 
-## Benchmarks
+```bash
+git submodule update --init --depth 1 third_party/ruy third_party/spdlog
+git -C third_party/ruy submodule update --init --depth 1 third_party/cpuinfo
 
-We translate the En->De test set *newstest2014* with multiple models:
+git clone --quiet --depth 1 --branch v0.2.2 \
+  https://github.com/google/sentencepiece.git "${TMPDIR:-/tmp}/sentencepiece"
+git clone --quiet --depth 1 --branch 20260526.0 \
+  https://github.com/abseil/abseil-cpp.git "${TMPDIR:-/tmp}/sentencepiece/third_party/abseil-cpp"
 
-* [OpenNMT-tf WMT14](https://opennmt.net/Models-tf/#translation): a base Transformer trained with OpenNMT-tf on the WMT14 dataset (4.5M lines)
-* [OpenNMT-py WMT14](https://opennmt.net/Models-py/#translation): a base Transformer trained with OpenNMT-py on the WMT14 dataset (4.5M lines)
-* [OPUS-MT](https://github.com/Helsinki-NLP/OPUS-MT-train/tree/master/models/en-de#opus-2020-02-26zip): a base Transformer trained with Marian on all OPUS data available on 2020-02-26 (81.9M lines)
+cmake -S native/ctranslate2-jni -B build-android -G Ninja \
+  -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+  -DANDROID_ABI=arm64-v8a \
+  -DANDROID_PLATFORM=android-24 \
+  -DANDROID_STL=c++_static \
+  -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+  -DCT2_SRC="$PWD" \
+  -DSPM_SRC="${TMPDIR:-/tmp}/sentencepiece"
 
-The benchmark reports the number of target tokens generated per second (higher is better). The results are aggregated over multiple runs. See the [benchmark scripts](tools/benchmark) for more details and reproduce these numbers.
+cmake --build build-android --target wmct2 -j"$(nproc)"
+```
 
-**Please note that the results presented below are only valid for the configuration used during this benchmark: absolute and relative performance may change with different settings.**
+### JNI Entry Points (`com.wasimaster.wmkeyboard.core.translate.Ct2Native`)
 
-#### CPU
+- `nativeLoad(String modelDir, int threads): long`
+- `nativeFree(long handle): void`
+- `nativeTranslate(long handle, byte[][] texts, String sourceTag, String targetTag, int beam): byte[][]`
+- `nativeTranslateWithGlossary(long handle, byte[][] texts, String sourceTag, String targetTag, int beam, String glossaryJson): byte[][]`
+- `nativeTranslatePrefixed(long handle, byte[][] texts, String prefix, int beam): byte[][]`
 
-| | Tokens per second | Max. memory | BLEU |
-| --- | --- | --- | --- |
-| **OpenNMT-tf WMT14 model** | | | |
-| OpenNMT-tf 2.31.0 (with TensorFlow 2.11.0) | 209.2 | 2653MB | 26.93 |
-| **OpenNMT-py WMT14 model** | | | |
-| OpenNMT-py 3.0.4 (with PyTorch 1.13.1) | 275.8 | 2012MB | 26.77 |
-| - int8 | 323.3 | 1359MB | 26.72 |
-| CTranslate2 3.6.0 | 658.8 | 849MB | 26.77 |
-| - int16 | 733.0 | 672MB | 26.82 |
-| - int8 | 860.2 | 529MB | 26.78 |
-| - int8 + vmap | 1126.2 | 598MB | 26.64 |
-| **OPUS-MT model** | | | |
-| Transformers 4.26.1 (with PyTorch 1.13.1) | 147.3 | 2332MB | 27.90 |
-| Marian 1.11.0 | 344.5 | 7605MB | 27.93 |
-| - int16 | 330.2 | 5901MB | 27.65 |
-| - int8 | 355.8 | 4763MB | 27.27 |
-| CTranslate2 3.6.0 | 525.0 | 721MB | 27.92 |
-| - int16 | 596.1 | 660MB | 27.53 |
-| - int8 | 696.1 | 516MB | 27.65 |
+---
 
-Executed with 4 threads on a [*c5.2xlarge*](https://aws.amazon.com/ec2/instance-types/c5/) Amazon EC2 instance equipped with an Intel(R) Xeon(R) Platinum 8275CL CPU.
+## CI Verification Results
 
-#### GPU
+Measured in GitHub Actions ([Run #2](https://github.com/AhmadNaruto/ctranslate2-glossary-android/actions/runs/52412160218) on commit `0a36199`, `ubuntu-24.04`):
 
-| | Tokens per second | Max. GPU memory | Max. CPU memory | BLEU |
-| --- | --- | --- | --- | --- |
-| **OpenNMT-tf WMT14 model** | | | | |
-| OpenNMT-tf 2.31.0 (with TensorFlow 2.11.0) | 1483.5 | 3031MB | 3122MB | 26.94 |
-| **OpenNMT-py WMT14 model** | | | | |
-| OpenNMT-py 3.0.4 (with PyTorch 1.13.1) | 1795.2 | 2973MB | 3099MB | 26.77 |
-| FasterTransformer 5.3 | 6979.0 | 2402MB | 1131MB | 26.77 |
-| - float16 | 8592.5 | 1360MB | 1135MB | 26.80 |
-| CTranslate2 3.6.0 | 6634.7 | 1261MB | 953MB | 26.77 |
-| - int8 | 8567.2 | 1005MB | 807MB | 26.85 |
-| - float16 | 10990.7 | 941MB | 807MB | 26.77 |
-| - int8 + float16 | 8725.4 | 813MB | 800MB | 26.83 |
-| **OPUS-MT model** | | | | |
-| Transformers 4.26.1 (with PyTorch 1.13.1) | 1022.9 | 4097MB | 2109MB | 27.90 |
-| Marian 1.11.0 | 3241.0 | 3381MB | 2156MB | 27.92 |
-| - float16 | 3962.4 | 3239MB | 1976MB | 27.94 |
-| CTranslate2 3.6.0 | 5876.4 | 1197MB | 754MB | 27.92 |
-| - int8 | 7521.9 | 1005MB | 792MB | 27.79 |
-| - float16 | 9296.7 | 909MB | 814MB | 27.90 |
-| - int8 + float16 | 8362.7 | 813MB | 766MB | 27.90 |
+- **`linux-test-and-bench`**:
+  - `GlossaryTest.*:DecodingTest.*`: **6/6 PASSED**
+    - `DecodingTest.DisableTokens`
+    - `GlossaryTest.JsonLoaderValidAndMalformed`
+    - `GlossaryTest.BiasAndSuffixForcingAndSatisfaction`
+    - `GlossaryTest.BeamSearchAndTargetPrefixOffset`
+    - `GlossaryTest.StrictDeadlineForcingAndGracefulRelease`
+    - `GlossaryTest.PrefixTrieForLargeGlossary`
+  - `benchmark_glossary` (`beam=4`, `steps=64`, `vocab=12000`):
+    - `terms=0`: `0.022364 ms` (`0.355 µs/step`)
+    - `terms=1`: `0.040652 ms` (`0.645 µs/step`)
+    - `terms=10`: `0.540595 ms` (`8.581 µs/step`)
+    - `terms=20`: `1.06724 ms` (`16.940 µs/step`)
+    - `terms=100`: `1.39671 ms` (`22.170 µs/step`)
+    - `terms=200`: `1.87204 ms` (`29.715 µs/step`)
+- **`android-arm64-jni`**:
+  - Built stripped `libwmct2.so` (`arm64-v8a`, ~`2.8M`), verified `ELF64` / `AArch64` headers via `llvm-readelf` and exported `nativeTranslateWithGlossary` symbol via `llvm-nm -D`.
+  - Downloadable artifact: `libwmct2-arm64-v8a` on the CI run page.
 
-Executed with CUDA 11 on a [*g5.xlarge*](https://aws.amazon.com/ec2/instance-types/g5/) Amazon EC2 instance equipped with a NVIDIA A10G GPU (driver version: 510.47.03).
+---
 
-## Contributing
+## Upstream & License
 
-CTranslate2 is a community-driven project. We welcome contributions of all kinds:
-* **New Model Support:** Help us implement more Transformer architectures.
-* **Performance:** Propose optimizations for CPU or GPU kernels.
-* **Bug Reports:** Open an issue if you find something not working as expected.
-* **Documentation:** Improve our guides or add new examples.
-
-Check out our [Contributing Guide](CONTRIBUTING.md) to learn how to set up your development environment.
-
-## Additional resources
-
-* [Documentation](https://opennmt.net/CTranslate2)
-* [Forum](https://forum.opennmt.net)
-* [Gitter](https://gitter.im/OpenNMT/CTranslate2)
+Based on [OpenNMT/CTranslate2](https://github.com/OpenNMT/CTranslate2) (`v4.8.4`), licensed under the [MIT License](LICENSE). See [native/ctranslate2-jni/README.md](native/ctranslate2-jni/README.md) for third-party dependency provenance (`ruy`, `spdlog`, `sentencepiece`, `abseil-cpp`).
