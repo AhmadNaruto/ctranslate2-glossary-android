@@ -1,6 +1,6 @@
 // JNI surface for CTranslate2 running Meta's NLLB-200 (distilled 600M, int8):
 // load the model directory once, translate a batch of sentences between two
-// of its 200 languages. Kotlin side: com.wasimaster.wmkeyboard.core.translate.Ct2Native.
+// of its 200 languages. Kotlin side: my.noveldokusha.ct2.Ct2Native.
 //
 // Text crosses the boundary as UTF-8 byte arrays, never as Java strings: JNI's
 // modified UTF-8 writes an emoji as two three-byte surrogates, which
@@ -283,7 +283,7 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM*, void*) {
 // gave it: NLLB's sentencepiece.bpe.model, or T5's spiece.model (MADLAD-400).
 // threads is how many cores one translation may use.
 JNIEXPORT jlong JNICALL
-Java_com_wasimaster_wmkeyboard_core_translate_Ct2Native_nativeLoad(JNIEnv* env, jobject, jstring modelDir, jint threads) {
+Java_my_noveldokusha_ct2_Ct2Native_nativeLoad(JNIEnv* env, jobject, jstring modelDir, jint threads) {
     try {
         const std::string dir = string(env, modelDir);
         auto loaded = std::make_unique<Engine>();
@@ -308,14 +308,14 @@ Java_com_wasimaster_wmkeyboard_core_translate_Ct2Native_nativeLoad(JNIEnv* env, 
 }
 
 JNIEXPORT void JNICALL
-Java_com_wasimaster_wmkeyboard_core_translate_Ct2Native_nativeFree(JNIEnv*, jobject, jlong handle) {
+Java_my_noveldokusha_ct2_Ct2Native_nativeFree(JNIEnv*, jobject, jlong handle) {
     delete engine(handle);
 }
 
 // Each of texts (UTF-8, one sentence each) from source into target, in order.
 // beam 1 is greedy search.
 JNIEXPORT jobjectArray JNICALL
-Java_com_wasimaster_wmkeyboard_core_translate_Ct2Native_nativeTranslate(
+Java_my_noveldokusha_ct2_Ct2Native_nativeTranslate(
         JNIEnv* env, jobject, jlong handle, jobjectArray texts, jstring sourceTag, jstring targetTag, jint beam) {
     try {
         Engine* e = engine(handle);
@@ -367,7 +367,7 @@ Java_com_wasimaster_wmkeyboard_core_translate_Ct2Native_nativeTranslate(
 // Same as nativeTranslate, with a JSON glossary payload parsed into token-ID
 // constraints for GlossaryLogitsProcessor. Existing JNI ABI is preserved.
 JNIEXPORT jobjectArray JNICALL
-Java_com_wasimaster_wmkeyboard_core_translate_Ct2Native_nativeTranslateWithGlossary(
+Java_my_noveldokusha_ct2_Ct2Native_nativeTranslateWithGlossary(
         JNIEnv* env, jobject, jlong handle, jobjectArray texts, jstring sourceTag, jstring targetTag, jint beam,
         jstring glossaryJson) {
     try {
@@ -439,7 +439,7 @@ Java_com_wasimaster_wmkeyboard_core_translate_Ct2Native_nativeTranslateWithGloss
 // [prefix] + SentencePiece pieces + "</s>", and the whole vocabulary is
 // scored. beam 1 is greedy search.
 JNIEXPORT jobjectArray JNICALL
-Java_com_wasimaster_wmkeyboard_core_translate_Ct2Native_nativeTranslatePrefixed(
+Java_my_noveldokusha_ct2_Ct2Native_nativeTranslatePrefixed(
         JNIEnv* env, jobject, jlong handle, jobjectArray texts, jstring prefixTag, jint beam) {
     try {
         Engine* e = engine(handle);

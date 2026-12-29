@@ -135,7 +135,7 @@ cmake -S native/ctranslate2-jni -B build-android -G Ninja \
 cmake --build build-android --target wmct2 -j"$(nproc)"
 ```
 
-### JNI Entry Points (`com.wasimaster.wmkeyboard.core.translate.Ct2Native`)
+### JNI Entry Points (`my.noveldokusha.ct2.Ct2Native`)
 
 - `nativeLoad(String modelDir, int threads): long`
 - `nativeFree(long handle): void`
@@ -165,7 +165,7 @@ Measured in GitHub Actions ([Run #2](https://github.com/AhmadNaruto/ctranslate2-
     - `terms=100`: `1.39671 ms` (`22.170 µs/step`)
     - `terms=200`: `1.87204 ms` (`29.715 µs/step`)
 - **`android-arm64-jni`**:
-  - Built stripped `libwmct2.so` (`arm64-v8a`, ~`2.8M`), verified `ELF64` / `AArch64` headers via `llvm-readelf` and exported `nativeTranslateWithGlossary` symbol via `llvm-nm -D`.
+  - Built stripped `libwmct2.so` (`arm64-v8a`, ~`2.8M`), verified `ELF64` / `AArch64` headers via `llvm-readelf` and exported `Java_my_noveldokusha_ct2_Ct2Native_*` symbols via `llvm-nm -D`.
   - Downloadable artifact: `libwmct2-arm64-v8a` on the CI run page.
 
 ---
